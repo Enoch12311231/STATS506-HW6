@@ -1,0 +1,352 @@
+---
+title: "STATS 506 — Homework 6"
+format:
+  html:
+    embed-resources: true
+    code-fold: true
+execute:
+  echo: true
+---
+
+```{r}
+#1
+#1a
+library(Rcpp)
+
+
+#' Calculate sample skewness using C++
+#' @param x A numeric vector of at least two finite values and has nonzero variance.
+#' @return A numeric scalar giving the sample skewness of x.
+cppFunction('
+double C_skewness(NumericVector x) {
+    const R_xlen_t n = x.size();
+    double sum = 0.0;
+
+    for (R_xlen_t i = 0; i < n; ++i) {
+        sum += x[i];
+    }
+    const double x_mean = sum / n;
+
+    double sum2 = 0.0;
+    double sum3 = 0.0;
+    for (R_xlen_t i = 0; i < n; ++i) {
+        const double d = x[i] - x_mean;
+        const double d2 = d * d;
+        sum2 += d2;
+        sum3 += d2 * d;
+    }
+
+    const double m2 = sum2 / n;
+    const double m3 = sum3 / n;
+    return m3 / std::pow(m2, 1.5);
+}
+')
+
+
+#1b
+#' Calculate sample skewness using base R
+#' @param x A numeric vector of at least two finite values and has nonzero variance.
+#' @return A numeric scalar giving the sample skewness of x.
+R_skewness <- function(x) {
+  d <- x - mean(x)
+  d2 <- d * d
+  m2 <- mean(d2)
+  m3 <- mean(d2 * d)
+  m3 / m2^1.5
+}
+
+
+#1c
+set.seed(506)
+x <- rnorm(1000)
+
+
+o_cpp <- C_skewness(x)
+o_r <- R_skewness(x)
+print(c(Rcpp = o_cpp, base_R = o_r), digits = 10)
+all.equal(o_cpp, o_r)
+#1d
+library(microbenchmark)
+
+
+set.seed(506)
+sizes <- c(1000, 100000, 1000000)
+results <- data.frame(
+  n = sizes,
+  Rcpp_ms = NA_real_,
+  base_R_ms = NA_real_,
+  speedup = NA_real_
+)
+
+
+for (i in seq_along(sizes)) {
+  x <- rnorm(sizes[i])
+  stopifnot(isTRUE(all.equal(C_skewness(x), R_skewness(x))))
+  timing <- microbenchmark(
+    Rcpp   = C_skewness(x),
+    base_R = R_skewness(x),
+    times  = 50
+  )
+
+  
+  median_ms <- tapply(timing$time, timing$expr, median) / 1e6
+  results$Rcpp_ms[i] <- median_ms[["Rcpp"]]
+  results$base_R_ms[i] <- median_ms[["base_R"]]
+}
+results$speedup <- results$base_R_ms / results$Rcpp_ms
+print(results, digits = 4, row.names = FALSE)
+#1e
+```
+
+As the results chart shows, we can see obviously that Rcpp improves a lot in computational performance. (the speed ups are all around 10 in three different sample size, and it seems that this speed up becomes higher as the sample size increases)
+
+```{r}
+#2
+#2a
+#checked that R's property of Lazy Evaluation, which means seed generating should be sooner than the cluster, from Chatgpt.
+source("E://Enochstudy//waldCI.R")
+
+
+setClass(
+  "bootstrapWaldCI",
+  contains = "waldCI",
+  slots = c(
+    data = "data.frame",
+    statistic = "function",
+    reps = "integer",
+    compute = "character"
+  )
+)
+
+
+#' Calculate one bootstrap estimate
+#' @param i Replicate index supplied by the apply function.
+#' @param data A data frame to resample by row.
+#' @param statistic A function that returns one finite numeric value.
+#' @return The statistic calculated from one bootstrap sample.
+bootstrapOnce <- function(i, data, statistic) {
+  n <- nrow(data)
+  rows <- sample.int(n, size = n, replace = TRUE)
+  value <- statistic(data[rows, , drop = FALSE])
+  stopifnot(is.numeric(value), length(value) == 1, is.finite(value))
+  unname(value)
+}
+
+
+#' Construct a bootstrap Wald confidence interval
+#' @param statistic A function that takes a data frame and returns one number.
+#' @param data A data frame whose rows are sampled with replacement.
+#' @param reps An integer giving the number of bootstrap samples.
+#' @param level A confidence level strictly between 0 and 1.
+#' @param compute Either "serial" or "parallel". 
+#' @return A bootstrapWaldCI object.
+makeBootstrapCI <- function(statistic, data, reps = 1000, level = 0.95,
+                            compute = c("serial", "parallel")) {
+  compute <- match.arg(compute)
+  
+  stopifnot(
+    is.function(statistic), is.data.frame(data), nrow(data) > 0,
+    is.numeric(reps), length(reps) == 1, is.finite(reps),
+    reps >= 2, reps <= .Machine$integer.max, reps == floor(reps),
+    is.numeric(level), length(level) == 1, is.finite(level),
+    level > 0, level < 1
+  )
+  estimate <- statistic(data)
+  stopifnot(is.numeric(estimate), length(estimate) == 1, is.finite(estimate))
+  if (compute == "serial") {
+    draws <- vapply(seq_len(reps), bootstrapOnce, numeric(1),
+                    data = data, statistic = statistic)
+  } else {
+    workers <- parallel::makePSOCKcluster(2)
+    on.exit(parallel::stopCluster(workers), add = TRUE)
+    workerSeed <- sample.int(1000000, 1)
+    parallel::clusterSetRNGStream(workers, iseed = workerSeed)
+    draws <- parallel::parSapply(workers, seq_len(reps), bootstrapOnce,
+                                 data = data, statistic = statistic)
+  }
+
+  
+  new("bootstrapWaldCI",
+      mean = unname(estimate),
+      sterr = sd(draws),
+      level = level,
+      data = data,
+      statistic = statistic,
+      reps = as.integer(reps),
+      compute = compute)
+}
+
+
+#' Repeat a bootstrap using the original data and settings
+#' @param object A bootstrapWaldCI object.
+#' @return A new bootstrapWaldCI object calculated from fresh resamples.
+setGeneric("rebootstrap", function(object) standardGeneric("rebootstrap"))
+setMethod("rebootstrap", "bootstrapWaldCI", function(object) {
+  makeBootstrapCI(
+    statistic = object@statistic,
+    data = object@data,
+    reps = object@reps,
+    level = object@level,
+    compute = object@compute
+  )
+})
+
+
+#2b
+set.seed(506)
+
+
+ci1 <- makeBootstrapCI(function(x) mean(x$y),
+                       ggplot2::diamonds,
+                       reps = 1000)
+ci1
+rebootstrap(ci1)
+
+
+serial_s <- system.time({
+  makeBootstrapCI(ci1@statistic, ci1@data, reps = 1000, compute = "serial")
+})[["elapsed"]]
+parallel_s <- system.time({
+  makeBootstrapCI(ci1@statistic, ci1@data, reps = 1000, compute = "parallel")
+})[["elapsed"]]
+
+
+data.frame(
+  compute = c("serial", "parallel"),
+  elapsed_seconds = c(serial_s, parallel_s)
+)
+```
+
+For 1000 bootstrap samples of the mean of "diamonds\$y", serial computation took 4.47 seconds and parallel computation took 19.47 seconds. In my point of view, a explanation might be that computing the mean doesn't require too much computation.
+
+```{r}
+#2c
+#' Estimate the coefficient of displacement in a fuel economy model
+#' @param data A data frame containing mpg, cyl, disp, and wt.
+#' @return The estimated coefficient of disp in the fitted linear model.
+dispCoef <- function(data) {
+  fit <- lm(mpg ~ cyl + disp + wt, data = data)
+  return(coef(fit)[["disp"]])
+}
+
+
+ci2 <- makeBootstrapCI(dispCoef,
+                       mtcars,
+                       reps = 1000)
+ci2
+rebootstrap(ci2)
+
+
+serial_s <- system.time({
+  makeBootstrapCI(dispCoef, mtcars, reps = 1000, compute = "serial")
+})[["elapsed"]]
+parallel_s <- system.time({
+  makeBootstrapCI(dispCoef, mtcars, reps = 1000, compute = "parallel")
+})[["elapsed"]]
+
+
+data.frame(
+  compute = c("serial", "parallel"),
+  elapsed_seconds = c(serial_s, parallel_s)
+)
+```
+
+For 1000 bootstrap estimates of the "disp" coefficient, serial computation took 0.49 seconds and parallel computation took 0.51 seconds. The two methods had similar runtimes, with serial computation finishing 0.02 seconds faster.
+
+```{r}
+#3
+library(lme4)
+library(ggplot2)
+library(parallel)
+source("E://常用软件//ps06q3.R")
+names(df)
+
+
+#3a
+#received an advice---only extracted those useful variables to speed up the time using in this task, and learnt the usage of on.exit() function, from Chatgpt. 
+#' Fit a mixed-effects logistic regression for one country
+#' @param data A data frame containing observations from one country.
+#' @return A fitted logistic mixed-effects model with a random intercept.
+fitCountry <- function(data) {
+  predictors <- c("prior_gpa", "forum_posts", "quiz_attempts")
+  for (v in predictors) {
+    data[[v]] <- as.numeric(scale(data[[v]]))
+  }
+  lme4::glmer(
+    completed_course ~ prior_gpa + forum_posts + quiz_attempts +
+      (1 | device_type),
+    data = data,
+    family = binomial()
+  )
+}
+
+
+vars <- c("completed_course", "prior_gpa", "forum_posts",
+          "quiz_attempts", "device_type")
+by_country <- split(df[vars], df$country, drop = TRUE)
+stopifnot(length(by_country) == 6)
+
+
+models_a <- vector("list", length(by_country))
+names(models_a) <- names(by_country)
+times_a <- numeric(length(by_country))
+
+
+total_a <- system.time({
+  for (i in seq_along(by_country)) {
+    times_a[i] <- system.time({
+      models_a[[i]] <- fitCountry(by_country[[i]])
+    })[["elapsed"]]
+  }
+  coefs_a <- lapply(models_a, lme4::fixef)
+})[["elapsed"]]
+
+
+results_a <- data.frame(
+  country = names(by_country),
+  elapsed_seconds = times_a,
+  forum_posts_coef = vapply(coefs_a, function(x) x[["forum_posts"]], numeric(1))
+)
+print(results_a, digits = 4, row.names = FALSE)
+
+
+ggplot(results_a, aes(x = forum_posts_coef,
+                      y = reorder(country, forum_posts_coef))) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 3) +
+  labs(
+    x = "Forum posts coefficient",
+    y = "Country"
+  ) +
+  theme_minimal()
+#3b
+#' Fit country models in parallel and show their fixed effects
+#' @param groups A named list of country-specific data frames.
+#' @param workers Number of socket workers used to fit the models.
+#' @return A named list of fixed-effect coefficient vectors, one per country.
+fitParallel <- function(groups, workers = 2) {
+  cl <- parallel::makePSOCKcluster(workers)
+  on.exit(parallel::stopCluster(cl), add = TRUE)
+  parallel::clusterExport(cl, "fitCountry", envir = environment())
+  parallel::parLapplyLB(cl, groups, function(data) {
+    lme4::fixef(fitCountry(data))
+  })
+}
+
+
+total_b <- system.time({
+  coefs_b <- fitParallel(by_country, workers = 2)
+})[["elapsed"]]
+timing_results <- data.frame(
+  method = c("Serial", "Parallel"),
+  elapsed_seconds = c(total_a, total_b)
+)
+print(timing_results, digits = 4, row.names = FALSE)
+
+
+speedup <- total_a / total_b
+print(speedup)
+
+
+all.equal(coefs_a, coefs_b, tolerance = 1e-6)
+```
